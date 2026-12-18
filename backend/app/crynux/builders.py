@@ -4,20 +4,58 @@ import random
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from ..errors import ValidationProblem
 from ..schemas import ImageGenRequest, MediaRef, VideoGenRequest
+from .availability import check_model_supported
 
 IMAGE_TASK, VIDEO_TASK = 0, 3
-IMAGE_EDIT_TOTAL_CHARS = 1_000_000  # docs: total of all image data URLs must stay under 1 MiB
-VIDEO_IMAGE_MAX_CHARS = 6_000_000
 RESERVED_PIPELINE_KEYS = {
     "prompt", "negative_prompt", "image", "last_image", "video", "mask_video", "width", "height",
     "num_frames", "fps", "num_inference_steps", "guidance_scale", "true_cfg_scale", "strength",
     "conditioning_scale", "generator",
 }
 
+# Crynux executes tasks with one of these dtypes. The Raw Task API also accepts "auto" and resolves it from its
+# loaded-models list, but when no row matches (for example a model whose catalog row has no dtype) the task is
+# rejected with "invalid execution configuration: dtype must be float16, bfloat16, or float32".
+# The studio therefore never sends "auto": it always sends a concrete value.
+SUPPORTED_DTYPES = ("float16", "bfloat16", "float32")
+# Used only when the catalog and the documented presets give no dtype. bfloat16 is what every documented
+# Crynux example and every preset in catalog.py uses; float16 is sent only when a model's own config asks for it.
+DEFAULT_DTYPE = "bfloat16"
+
+
+def _dtype_problem(value: Any, model: str | None) -> ValidationProblem:
+    shown = f"'{value}'" if isinstance(value, str) else repr(value)
+    return ValidationProblem(
+        f"Unsupported dtype {shown} for model '{model or 'unknown'}'. Crynux accepts only float16, bfloat16 or float32.",
+        field="dtype", code="invalid_dtype",
+        hint="The model's configuration lists a dtype Crynux cannot run. Pick another model, or refresh the model list in Settings.",
+        details={"dtype": value if isinstance(value, (str, int, float, bool, type(None))) else str(value),
+                 "model": model, "supported": list(SUPPORTED_DTYPES)},
+    )
+
+
+def resolve_dtype(value: Any, model: str | None = None) -> str:
+    """The dtype to send for a model. A supported value is kept exactly as configured. A missing value or "auto"
+    becomes DEFAULT_DTYPE. Anything else is a configuration error and is reported locally."""
+    if value is None or (isinstance(value, str) and value.strip().lower() in ("", "auto")):
+        return DEFAULT_DTYPE
+    if isinstance(value, str) and value.strip().lower() in SUPPORTED_DTYPES:
+        return value.strip().lower()
+    raise _dtype_problem(value, model)
+
+
+def validate_task_args(task_args: dict) -> None:
+    """Last check before a task can be submitted: refuse a payload Crynux would reject for its dtype."""
+    dtype = task_args.get("dtype")
+    if not isinstance(dtype, str) or dtype not in SUPPORTED_DTYPES:
+        model = (task_args.get("base_model") or {}).get("name") if isinstance(task_args.get("base_model"), dict) else None
+        raise _dtype_problem(dtype, model)
+
 
 class Inputs(Protocol):
-    def image_url(self, ref: MediaRef, max_chars: int | None) -> str: ...
+    def image_url(self, ref: MediaRef) -> str: ...
     def video_url(self, ref: MediaRef) -> str: ...
     def audio_url(self, ref: MediaRef) -> str: ...
 
@@ -54,6 +92,7 @@ def image_mode(req: ImageGenRequest) -> str:
 
 
 def build_image_task(req: ImageGenRequest, inputs: Inputs, variant: dict, task_version: str) -> BuiltTask:
+    check_model_supported(req.model)
     defaults = variant.get("task_defaults", {})
     cfg: dict[str, Any] = {
         "image_width": snap(req.width),
@@ -68,15 +107,14 @@ def build_image_task(req: ImageGenRequest, inputs: Inputs, variant: dict, task_v
     args: dict[str, Any] = {
         "version": task_version,
         "base_model": {"name": req.model, "revision": None},
-        "dtype": variant.get("dtype") or "auto",
+        "dtype": resolve_dtype(variant.get("dtype"), req.model),
         "prompt": req.prompt,
         "task_config": cfg,
     }
     if req.negative_prompt and req.negative_prompt.strip():
         args["negative_prompt"] = req.negative_prompt.strip()
     if req.references:
-        per = IMAGE_EDIT_TOTAL_CHARS // len(req.references)
-        args["images"] = [inputs.image_url(r, per) for r in req.references]
+        args["images"] = [inputs.image_url(r) for r in req.references]
         if req.strength is not None:
             args["strength"] = req.strength
     if req.lora:
@@ -85,6 +123,7 @@ def build_image_task(req: ImageGenRequest, inputs: Inputs, variant: dict, task_v
         args["quantization_config"] = variant["quantization_config"]
     if variant.get("components"):
         args["components"] = variant["components"]
+    validate_task_args(args)
     return BuiltTask(
         IMAGE_TASK, args, req.min_vram or variant.get("min_vram"), req.queue_timeout, image_mode(req)
     )
@@ -111,35 +150,36 @@ def video_mode(req: VideoGenRequest) -> str:
 
 
 def validate_video_request(req: VideoGenRequest) -> str:
-    """Raise ValueError with a human message for combinations the API documents as invalid."""
+    """Raise ValidationProblem with a human message for combinations the API documents as invalid."""
     has_media = any([req.image, req.last_image, req.keyframes, req.references, req.video, req.audio, req.animate])
     if not req.prompt.strip() and not has_media:
-        raise ValueError("Add a prompt or at least one reference file.")
+        raise ValidationProblem("Add a prompt or at least one reference file.")
     if req.keyframes and (req.image or req.last_image):
-        raise ValueError("Keyframes cannot be combined with a first or last frame image.")
+        raise ValidationProblem("Keyframes cannot be combined with a first or last frame image.")
     if req.last_image and not req.image:
-        raise ValueError("A last frame needs a first frame image as well.")
+        raise ValidationProblem("A last frame needs a first frame image as well.")
     if req.mask_video and not (req.video or req.animate):
-        raise ValueError("A mask video needs a source video or character animation.")
+        raise ValidationProblem("A mask video needs a source video or character animation.")
     if req.audio and not (req.image or any(r.type in ("image", "video") for r in req.references)):
-        raise ValueError("Audio needs an image or visual reference to animate.")
+        raise ValidationProblem("Audio needs an image or visual reference to animate.")
     if req.references and all(r.type == "audio" for r in req.references):
-        raise ValueError("References cannot be audio only. Add at least one image or video.")
+        raise ValidationProblem("References cannot be audio only. Add at least one image or video.")
     if req.animate and req.animate.mode == "replace":
         if not req.animate.background_video or not req.mask_video:
-            raise ValueError("Character replacement needs a background video and a mask video.")
+            raise ValidationProblem("Character replacement needs a background video and a mask video.")
     if req.pipeline_args:
         bad = sorted(set(req.pipeline_args) & RESERVED_PIPELINE_KEYS)
         if bad:
-            raise ValueError(f"pipeline_args cannot contain reserved keys: {', '.join(bad)}.")
+            raise ValidationProblem(f"pipeline_args cannot contain reserved keys: {', '.join(bad)}.")
     if req.loras:
         for lora in req.loras:
             if not isinstance(lora, dict) or not lora.get("model"):
-                raise ValueError("Each LoRA needs a Hugging Face repo id in 'model'.")
+                raise ValidationProblem("Each LoRA needs a Hugging Face repo id in 'model'.")
     return video_mode(req)
 
 
 def build_video_task(req: VideoGenRequest, inputs: Inputs, variant: dict, task_version: str) -> BuiltTask:
+    check_model_supported(req.model)
     mode = validate_video_request(req)
     defaults = variant.get("task_defaults", {})
     fps = req.fps or defaults.get("fps") or 16
@@ -164,7 +204,7 @@ def build_video_task(req: VideoGenRequest, inputs: Inputs, variant: dict, task_v
     args: dict[str, Any] = {
         "version": task_version,
         "base_model": {"name": req.model, "revision": None},
-        "dtype": variant.get("dtype") or "bfloat16",
+        "dtype": resolve_dtype(variant.get("dtype"), req.model),
         "task_config": cfg,
     }
     if req.prompt.strip():
@@ -172,7 +212,7 @@ def build_video_task(req: VideoGenRequest, inputs: Inputs, variant: dict, task_v
     if req.negative_prompt and req.negative_prompt.strip():
         args["negative_prompt"] = req.negative_prompt.strip()
 
-    img = lambda ref: inputs.image_url(ref, VIDEO_IMAGE_MAX_CHARS)  # noqa: E731
+    img = inputs.image_url
     if req.image:
         args["image"] = img(req.image)
     if req.last_image:
@@ -226,6 +266,7 @@ def build_video_task(req: VideoGenRequest, inputs: Inputs, variant: dict, task_v
         args["quantization_config"] = variant["quantization_config"]
     if variant.get("components"):
         args["components"] = variant["components"]
+    validate_task_args(args)
     return BuiltTask(VIDEO_TASK, args, req.min_vram or variant.get("min_vram"), req.queue_timeout, mode)
 
 

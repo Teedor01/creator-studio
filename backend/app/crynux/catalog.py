@@ -4,7 +4,8 @@ import logging
 import time
 from typing import Any
 
-from .client import CrynuxClient, CrynuxError
+from ..errors import CrynuxError
+from .availability import unsupported_reason
 
 log = logging.getLogger("studio.catalog")
 
@@ -164,6 +165,7 @@ def _model_entry(kind: str, model_id: str, variants: list[dict], source: str) ->
         "negative_prompt": supports_negative_prompt(kind, model_id),
         "task_defaults": preset.get("task_defaults", {}),
         "pipeline_args": preset.get("pipeline_args"),
+        "unsupported_reason": unsupported_reason(model_id),     # set for ids Crynux cannot run, even if a catalog lists them
     }
 
 
@@ -176,25 +178,41 @@ def documented_models(kind: str) -> list[dict]:
 
 
 class Catalog:
-    def __init__(self, client: CrynuxClient, ttl: int = 300):
-        self.client = client
-        self.ttl = ttl
-        self._cache: dict[str, tuple[float, dict]] = {}
+    """Model catalog, cached PER USER: a user's project decides which models are loaded for them."""
 
-    async def get(self, kind: str, refresh: bool = False) -> dict:
-        cached = self._cache.get(kind)
-        if cached and not refresh and time.time() - cached[0] < self.ttl:
+    MAX_ENTRIES = 512
+
+    def __init__(self, creds, ttl: int = 300):
+        self.creds = creds
+        self.ttl = ttl
+        self._cache: dict[tuple[str, str], tuple[float, dict, str | None]] = {}
+        creds.on_change(self.invalidate)
+
+    def invalidate(self, user_id: str) -> None:
+        for key in [k for k in self._cache if k[0] == user_id]:
+            self._cache.pop(key, None)
+
+    async def get(self, user_id: str, kind: str, refresh: bool = False) -> dict:
+        version = self.creds.version(user_id)
+        cached = self._cache.get((user_id, kind))
+        if cached and not refresh and cached[2] == version and time.time() - cached[0] < self.ttl:
             return cached[1]
-        result = await self._load(kind)
+        result = await self._load(user_id, kind)
         ttl_ok = result["source"] == "live"
-        self._cache[kind] = (time.time() if ttl_ok else time.time() - self.ttl + 20, result)
+        self._cache[(user_id, kind)] = (time.time() if ttl_ok else time.time() - self.ttl + 20, result, version)
+        while len(self._cache) > self.MAX_ENTRIES:
+            self._cache.pop(next(iter(self._cache)), None)
         return result
 
-    async def _load(self, kind: str) -> dict:
+    async def _load(self, user_id: str, kind: str) -> dict:
         error: dict | None = None
-        if self.client.configured:
+        try:
+            client = self.creds.client_for(user_id)
+        except CrynuxError as exc:
+            error = exc.to_dict()
+        else:
             try:
-                rows = extract_rows(await self.client.list_models(kind))
+                rows = extract_rows(await client.list_models(kind))
                 grouped: dict[str, list[dict]] = {}
                 for row in rows:
                     mid = _row_id(row)
@@ -204,10 +222,8 @@ class Catalog:
                     models = [_model_entry(kind, mid, vs, "live") for mid, vs in grouped.items()]
                     return {"kind": kind, "source": "live", "models": models, "error": None, "fetched_at": time.time()}
                 error = {"code": "empty_catalog", "message": "Crynux returned no loaded models for this project."}
-            except CrynuxError as exc:
+            except CrynuxError as exc:       # the catalog is a soft fallback: it never flags a key, jobs and "Test connection" do
                 error = exc.to_dict()
-        else:
-            error = {"code": "not_configured", "message": "Crynux is not configured."}
         return {
             "kind": kind,
             "source": "documented",
@@ -216,10 +232,10 @@ class Catalog:
             "fetched_at": time.time(),
         }
 
-    async def resolve_variant(self, kind: str, model: str, min_vram: int | None = None) -> dict:
+    async def resolve_variant(self, user_id: str, kind: str, model: str, min_vram: int | None = None) -> dict:
         """Settings to submit with a model: dtype, quantization, components, defaults."""
         try:
-            cat = await self.get(kind)
+            cat = await self.get(user_id, kind)
         except Exception:  # catalog problems must never block a submission
             cat = {"models": []}
         entry = next((m for m in cat["models"] if m["id"].lower() == model.lower()), None)
