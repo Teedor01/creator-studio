@@ -51,6 +51,7 @@ def summary(g: Generation, media: list[Media], has_experiment: bool) -> dict:
 def references(g: Generation, inputs: MediaInputs) -> list[dict]:
     req = (g.params or {}).get("request", {})
     out: list[dict] = []
+    inputs = inputs.for_user(g.user_id)
 
     def add(role: str, ref):
         info = inputs.public_url(ref)
