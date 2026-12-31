@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     poll_interval: float = 5.0
     poll_max_interval: float = 15.0
     job_max_seconds: int = 14400
-    max_upload_mb: int = 50
+    max_upload_mb: int = 1
     max_concurrent_submits: int = 4
     poll_max_consecutive_errors: int = 12
     catalog_ttl_seconds: int = 300
