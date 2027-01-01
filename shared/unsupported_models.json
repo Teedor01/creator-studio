@@ -1,0 +1,10 @@
+{
+  "_comment": "Model ids the studio will not submit to Crynux. Read by the backend (app/crynux/availability.py) and the frontend (src/lib/availability.ts). Add an entry only with evidence that Crynux cannot run the id, and remove it once Crynux accepts the model. Matching ignores case and an optional 'openai/' prefix.",
+  "models": [
+    {
+      "ids": ["gpt-image-2.5-flare", "gpt-image-2.5-flare-2026-09-08"],
+      "name": "GPT Image 2.5 Flare",
+      "reason": "GPT Image 2.5 Flare is a closed OpenAI model that is only served through OpenAI's own API, and it has no Hugging Face repository. Crynux runs Hugging Face Diffusers models and rejected this id with 'invalid base model: huggingface model not found'."
+    }
+  ]
+}

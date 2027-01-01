@@ -1,0 +1,27 @@
+.env
+.env.*
+!.env.example
+data/
+backend/data-mock/
+smoke-test-results/
+node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+*.tsbuildinfo
+# runtime data that must never be committed: databases (and their journals/backups), uploads, generated media, local secrets
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.bak
+.dev-secrets.json
+uploads/
+media/
+tmp/
+*.log
+backend/data/
+data-mock/
